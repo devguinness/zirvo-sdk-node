@@ -1,0 +1,35 @@
+Zirvo SDK License
+
+Copyright (c) 2026 Zirvo. All rights reserved.
+
+1. Grant. Zirvo grants you a limited, non-exclusive, non-transferable,
+   revocable license to use and copy this software development kit (the
+   "SDK") solely to integrate applications that you own or control with
+   the Zirvo service, and to distribute the SDK solely as an embedded,
+   unmodified part of those applications.
+
+2. Restrictions. Except as expressly granted above, you may not:
+   (a) use the SDK for any purpose unrelated to the Zirvo service;
+   (b) redistribute, sublicense, sell, rent or otherwise make the SDK
+       available on a standalone basis;
+   (c) modify the SDK or create derivative works of it, other than
+       configuration through its documented interfaces;
+   (d) use the SDK to build, offer or support a product or service that
+       competes with Zirvo;
+   (e) remove or alter any copyright, license or proprietary notice; or
+   (f) reverse engineer the SDK except to the extent that restriction
+       is prohibited by applicable law.
+
+3. Ownership. The SDK is licensed, not sold. Zirvo retains all right,
+   title and interest in the SDK. This license grants no rights in the
+   Zirvo name, logos or trademarks.
+
+4. Termination. This license terminates automatically if you breach it
+   or when your right to use the Zirvo service ends. On termination you
+   must stop using the SDK and delete all copies in your possession,
+   except copies already distributed as an embedded part of your
+   applications under section 1.
+
+5. Disclaimer. THE SDK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+   KIND. TO THE MAXIMUM EXTENT PERMITTED BY LAW, ZIRVO IS NOT LIABLE
+   FOR ANY DAMAGES ARISING FROM THE USE OF THE SDK.
