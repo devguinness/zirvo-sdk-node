@@ -1,23 +1,109 @@
 # zirvo-sdk — Zirvo for Node.js / TypeScript
 
+## Install
+
 ```sh
 npm install zirvo-sdk
 ```
 
+## Configure secrets
+
+Generate the single-use connection token in the Zirvo dashboard. In your
+host's secret manager or environment settings — never in code, a repository,
+a log, or shell history — configure:
+
+- `ZIRVO_ENROLL_TOKEN`: the token from the dashboard. It expires in
+  15 minutes and is consumed by the first enrollment.
+- `ZIRVO_STATE_FILE`: an absolute path on a persistent private volume
+  outside the repository, for example `/var/lib/my-app/zirvo-state.json`
+  (example only — there is no default state path, and if the variable is
+  unset nothing is written to disk). The SDK writes the issued credential
+  there atomically with mode `0600`, so restarts and credential rotation
+  keep working after the token is gone. The directory must be a real
+  private directory: the SDK refuses to read or persist the credential if
+  it is a symlink or world-writable.
+
+For local development, put the same names in a `.env` file ignored by Git
+and load it — Node does not read `.env` by itself. Run
+`node --env-file=.env your-app.js` or use dotenv; without a loader the
+variables never reach the process and the SDK stays a no-op. If your platform has no persistent volume, do not point
+`ZIRVO_STATE_FILE` at ephemeral storage: inject `ZIRVO_CREDENTIAL` and
+`ZIRVO_AGENT_ID` from your secret manager and use `onCredential` to update
+that secret manager whenever enrollment or rotation issues a credential:
+
 ```js
-const { Zirvo } = require("zirvo-sdk");
-const zirvo = new Zirvo({ appName: "my-app", framework: "express" });
-await zirvo.start(); // enrolls with ZIRVO_ENROLL_TOKEN; persist the credential via onCredential
-app.use(zirvo.middleware());
-zirvo.loginFailed({ username, ip: req.ip });
+// Replace the body with your secret manager's real write call
+// (your cloud/host provider client). It must store both values
+// under these names so the next boot injects them as the
+// ZIRVO_CREDENTIAL / ZIRVO_AGENT_ID environment variables.
+// Never log the values and never commit them.
+async function saveZirvoCredential(credential, agentId) {
+  await yourSecretManager.set("ZIRVO_CREDENTIAL", credential);
+  await yourSecretManager.set("ZIRVO_AGENT_ID", agentId);
+}
+
+const zirvo = new Zirvo({
+  appName: "my-app",
+  framework: "express",
+  onCredential: saveZirvoCredential,
+});
 ```
 
-Next.js: `export const GET = zirvo.wrap(handler)`. ESM works too:
-`import { Zirvo } from "zirvo-sdk"`.
+After the first successful signal in the dashboard, remove
+`ZIRVO_ENROLL_TOKEN` from the host configuration. Keep the state file or
+the persisted credential. If that state is lost, generate a new connection
+token in the dashboard and enroll again.
 
-Set `ZIRVO_ENROLL_TOKEN` in the environment (from the Zirvo dashboard)
-before starting. Without a token or a saved credential the SDK is a
-complete no-op. Docs: https://docs.zirvo.app
+With multiple instances, enroll once before scaling, give each instance its
+own agent/state file, or use the secret-manager path. A shared state file
+must be on a filesystem with reliable locking and a single writer.
+
+## Use
+
+CommonJS, added to your existing Express app (`app` below is the Express
+app you already have; the SDK does not create one), with the middleware
+registered before your routes:
+
+```js
+const { Zirvo } = require("zirvo-sdk");
+
+const zirvo = new Zirvo({ appName: "my-app", framework: "express" });
+// `app` is your existing Express app; register this before your routes.
+app.use(zirvo.middleware());
+
+// Register your routes after the middleware.
+
+void zirvo.start();
+```
+
+ESM:
+
+```js
+import { Zirvo } from "zirvo-sdk";
+
+const zirvo = new Zirvo({ appName: "my-app", framework: "express" });
+// `app` is your existing Express app; register this before your routes.
+app.use(zirvo.middleware());
+
+// Register your routes after the middleware.
+
+void zirvo.start();
+```
+
+`start()` does not need to block application boot: enrollment and the first
+heartbeat run in the background, and failures are isolated from your app.
+Call `await zirvo.stop()` from your existing graceful-shutdown handler.
+
+Next.js route handlers can use `export const GET = zirvo.wrap(handler)`.
+Report authentication events from your login code, for example
+`zirvo.loginFailed({ username, ip: req.ip })`.
+
+Without a token, a saved credential, or a state file, the SDK is a complete
+no-op: your app runs normally, nothing is sent, and it logs a warning
+saying so. To check the first signal, open **Agents** in the dashboard
+after deploying — the app should appear within 5 minutes. If it does not,
+first verify the environment names actually reached the process (check the
+names are set, never print the values). Docs: https://docs.zirvo.app
 
 ## What it does
 
