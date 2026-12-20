@@ -6,7 +6,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const SDK_VERSION = "1.0.1";
+const SDK_VERSION = "1.0.2";
 // Production backend origin, the same one the host agent enrolls
 // against. Override with ZIRVO_ENDPOINT.
 const DEFAULT_ENDPOINT = "https://zirvobackend.squareweb.app";
@@ -25,6 +25,12 @@ function canonical(value) {
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
   return "{" + Object.keys(value).sort().map(k => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
 }
+function optString(value) {
+  return typeof value === "string" && value ? value : null;
+}
+function optCallback(value) {
+  return typeof value === "function" ? value : null;
+}
 function secretPosture(value) {
   if (value === undefined || value === null || value === "") return { missing: true, weak: false };
   const v = String(value);
@@ -33,24 +39,34 @@ function secretPosture(value) {
 
 class Zirvo {
   constructor(options = {}) {
-    if (!options || typeof options !== "object") options = {};
-    this.endpoint = (options.endpoint || process.env.ZIRVO_ENDPOINT || DEFAULT_ENDPOINT).replace(/\/$/, "");
-    this.token = options.token || process.env.ZIRVO_ENROLL_TOKEN || null;
-    this.credential = options.credential || process.env.ZIRVO_CREDENTIAL || null;
-    this.agentId = options.agentId || process.env.ZIRVO_AGENT_ID || null;
-    this.publicKey = options.commandPublicKey || process.env.ZIRVO_COMMAND_PUBLIC_KEY || null;
-    this.appName = String(options.appName || "node-app");
-    this.framework = String(options.framework || "node");
-    this.environment = options.environment || process.env.NODE_ENV || "production";
-    this.appVersion = options.appVersion || "0.0.0";
-    this.secret = options.secret; // inspected locally only, never sent
-    this.corsWildcard = !!options.corsWildcard;
-    this.securityHeaders = options.securityHeaders || null; // array of header names the app sets
-    this.allowlistIps = new Set(Array.isArray(options.allowlistIps) ? options.allowlistIps : []);
-    this.ownerUserIds = new Set((Array.isArray(options.ownerUserIds) ? options.ownerUserIds : []).map(String));
-    this.onRevokeSessions = options.onRevokeSessions || null;
-    this.onKillSwitch = options.onKillSwitch || null;
-    this.onCredential = options.onCredential || null; // persist it: enroll token is single-use
+    // Never throws: wrong-typed options (and even throwing getters)
+    // fall back to safe defaults instead of breaking the host app.
+    try { this._init(options); } catch { try { this._init({}); } catch {} }
+  }
+  _init(options) {
+    if (!options || typeof options !== "object" || Array.isArray(options)) options = {};
+    this.endpoint = (optString(options.endpoint) || process.env.ZIRVO_ENDPOINT || DEFAULT_ENDPOINT).replace(/\/$/, "");
+    this.token = optString(options.token) || process.env.ZIRVO_ENROLL_TOKEN || null;
+    this._explicitCredential = !!optString(options.credential);
+    this.credential = optString(options.credential) || process.env.ZIRVO_CREDENTIAL || null;
+    this.agentId = optString(options.agentId) || process.env.ZIRVO_AGENT_ID || null;
+    this.publicKey = optString(options.commandPublicKey) || process.env.ZIRVO_COMMAND_PUBLIC_KEY || null;
+    this.appName = optString(options.appName) || "node-app";
+    this.framework = optString(options.framework) || "node";
+    this.environment = optString(options.environment) || process.env.NODE_ENV || "production";
+    this.appVersion = optString(options.appVersion) || "0.0.0";
+    this.secret = typeof options.secret === "string" ? options.secret : undefined; // inspected locally only, never sent
+    this.corsWildcard = options.corsWildcard === true;
+    this.securityHeaders = Array.isArray(options.securityHeaders)
+      ? options.securityHeaders.filter((h) => typeof h === "string") : null;
+    this.allowlistIps = new Set(Array.isArray(options.allowlistIps)
+      ? options.allowlistIps.filter((ip) => typeof ip === "string") : []);
+    this.ownerUserIds = new Set((Array.isArray(options.ownerUserIds) ? options.ownerUserIds : [])
+      .filter((id) => typeof id === "string" || (typeof id === "number" && Number.isFinite(id))).map(String));
+    this.onRevokeSessions = optCallback(options.onRevokeSessions);
+    this.onKillSwitch = optCallback(options.onKillSwitch);
+    this.onCredential = optCallback(options.onCredential); // may return a Promise; awaited in isolation
+    this.stateFile = optString(options.stateFile) || process.env.ZIRVO_STATE_FILE || null;
     this.killSwitches = new Map();
     this.blockedIps = new Map();   // ip -> expiresAt ms
     this.blockedUsers = new Map(); // userId -> expiresAt ms
@@ -65,38 +81,219 @@ class Zirvo {
     this._timer = null;
     this._flushTimer = null;
     this._loginFailures = new Map();
+    this._warned = new Set();
+    this._startPromise = null;
+    this._heartbeatPromise = null;
+    this._pendingPersist = false; // rotated credential held in memory only, lock was unavailable
+    this._pendingBaseCredential = null; // credential the state file held when rotation was deferred
+    this._lockTimeoutMs = 10000;
   }
 
   // ---- lifecycle -------------------------------------------------
-  async start() {
+  _warn(key, message) {
+    if (this._warned.has(key)) return;
+    this._warned.add(key);
+    try { console.warn(`[zirvo-sdk] ${message}`); } catch {}
+  }
+  _endpointAllowed() {
     try {
-      if (!this.credential && this.token) await this._enroll();
-      if (!this.credential && !this.token) return false;
-      if (this.credential) await this.heartbeat();
-      // Keep retrying on the timer after a transient boot failure;
-      // a rejected token sets stopped and ends the retries.
-      if (!this.stopped && !this._timer) {
-        this._timer = setInterval(() => { this.heartbeat().catch(() => {}); }, 300000);
-        this._timer.unref && this._timer.unref();
-      }
-      return !!this.credential;
+      const url = new URL(this.endpoint);
+      return url.protocol === "https:" ||
+        (url.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(url.hostname));
     } catch { return false; }
   }
-  stop() { this.stopped = true; if (this._timer) clearInterval(this._timer); if (this._flushTimer) clearTimeout(this._flushTimer); }
-
-  async _enroll() {
-    const res = await this._request("/agents/enroll", {
-      token: this.token, hostname: this.appName.slice(0, 128), agent_version: SDK_VERSION,
-      os: `node ${process.version}`, arch: this.framework.slice(0, 32), mode: "sdk_node",
-    }, false);
-    if (res && res.credential) {
-      this.credential = res.credential; this.agentId = res.agent_id;
-      if (this.onCredential) { try { this.onCredential(res.credential, res.agent_id); } catch {} }
-      if (res.command_public_key) this.publicKey = res.command_public_key;
+  _statePath() {
+    if (!this.stateFile) return null;
+    const resolved = path.resolve(String(this.stateFile));
+    if (!path.isAbsolute(String(this.stateFile))) {
+      this._warn("state-relative", "ZIRVO_STATE_FILE must be an absolute path on a persistent private volume outside the repository; ignoring it.");
+      return null;
+    }
+    return resolved;
+  }
+  // The state directory itself must be trustworthy: a symlinked or
+  // world-writable directory lets another local user plant or swap
+  // the credential file, so state is neither read nor written there.
+  _stateDirSafe(dir) {
+    let stat;
+    try { stat = fs.lstatSync(dir); } catch { return true; } // not created yet; created 0700 on write
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      this._warn("state-dir-unsafe", "The directory of ZIRVO_STATE_FILE is a symlink or not a directory; refusing to read or persist the credential there. Point it at a real private directory on a persistent volume.");
+      return false;
+    }
+    if (process.platform !== "win32" && (stat.mode & 0o002)) {
+      this._warn("state-dir-unsafe", "The directory of ZIRVO_STATE_FILE is world-writable; refusing to read or persist the credential there. Use a private directory (for example mode 0700) on a persistent volume.");
+      return false;
+    }
+    return true;
+  }
+  _readState() {
+    const file = this._statePath();
+    if (!file) return null;
+    if (!this._stateDirSafe(path.dirname(file))) return null;
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16384) {
+        this._warn("state-invalid", "ZIRVO_STATE_FILE is not a regular private state file; ignoring it.");
+        return null;
+      }
+      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!data || data.version !== 1 || typeof data.credential !== "string" || !data.credential) return null;
+      try { fs.chmodSync(file, 0o600); } catch {}
+      return { credential: data.credential, agentId: typeof data.agentId === "string" ? data.agentId : null };
+    } catch { return null; }
+  }
+  _loadState() {
+    const state = this._readState();
+    if (!state) return false;
+    // A persisted state file holds the freshest credential (it is
+    // rewritten on rotation), so it wins over a possibly stale
+    // ZIRVO_CREDENTIAL env value. An explicitly passed credential
+    // option still wins over both.
+    if (!this._explicitCredential) {
+      this.credential = state.credential;
+      if (state.agentId) this.agentId = state.agentId;
+      return true;
+    }
+    if (this.credential === state.credential && !this.agentId) this.agentId = state.agentId;
+    return false;
+  }
+  async _acquireStateLock() {
+    const file = this._statePath();
+    if (!file) return () => {};
+    const dir = path.dirname(file);
+    const lock = `${file}.lock`;
+    if (!this._stateDirSafe(dir)) return () => {}; // onCredential may still persist; the file must not
+    try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {
+      this._warn("state-dir", "Could not create the directory for ZIRVO_STATE_FILE; credential persistence is unavailable.");
+      return () => {};
+    }
+    const deadline = Date.now() + this._lockTimeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const fd = fs.openSync(lock, "wx", 0o600);
+        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`);
+        return () => { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} };
+      } catch (error) {
+        if (!error || error.code !== "EEXIST") break;
+        try {
+          if (Date.now() - fs.statSync(lock).mtimeMs > 30000) { fs.unlinkSync(lock); continue; }
+        } catch { continue; }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    this._warn("state-lock", "Timed out waiting for the ZIRVO_STATE_FILE lock; another instance may be enrolling.");
+    return null;
+  }
+  _writeStateLocked() {
+    const file = this._statePath();
+    if (!file || !this.credential) return false;
+    const dir = path.dirname(file);
+    const temp = `${file}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    let fd = null;
+    try {
+      if (!this._stateDirSafe(dir)) return false;
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (!this._stateDirSafe(dir)) return false;
+      fd = fs.openSync(temp, "wx", 0o600);
+      fs.writeFileSync(fd, JSON.stringify({
+        version: 1, agentId: this.agentId, credential: this.credential,
+        updatedAt: new Date().toISOString(),
+      }) + "\n");
+      fs.fsyncSync(fd);
+      fs.closeSync(fd); fd = null;
+      if (!this._stateDirSafe(dir)) { try { fs.unlinkSync(temp); } catch {} return false; }
+      fs.renameSync(temp, file);
+      try { fs.chmodSync(file, 0o600); } catch {}
+      try {
+        const dirFd = fs.openSync(dir, "r");
+        try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+      } catch {}
+      return true;
+    } catch {
+      if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+      try { fs.unlinkSync(temp); } catch {}
+      this._warn("state-write", "Could not persist the Zirvo credential to ZIRVO_STATE_FILE. Check that it is on a writable persistent private volume outside the repository.");
+      return false;
     }
   }
+  async _persistCredentialLocked() {
+    let persisted = false;
+    if (this._statePath()) persisted = this._writeStateLocked();
+    if (this.onCredential) {
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => this.onCredential(this.credential, this.agentId)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000)),
+        ]);
+        persisted = true;
+      } catch {
+        this._warn("credential-callback", "onCredential failed or timed out; the credential was not confirmed as persisted.");
+      }
+    }
+    if (!persisted) {
+      this._warn("credential-not-persisted", "The enroll token is single-use, but no credential persistence is configured. Set ZIRVO_STATE_FILE to a persistent private volume outside the repository or persist ZIRVO_CREDENTIAL/ZIRVO_AGENT_ID through onCredential in your secret manager.");
+    }
+    return persisted;
+  }
+  async start() {
+    if (this._startPromise) return this._startPromise;
+    this._startPromise = (async () => {
+      try {
+        this.stopped = false;
+        if (!this._endpointAllowed()) {
+          this._warn("endpoint", "Refusing to send Zirvo credentials to a non-HTTPS endpoint (except localhost).");
+          return false;
+        }
+        this._loadState();
+        if (!this.credential && this.token) await this._enroll();
+        if (!this.credential && !this.token) {
+          this._warn("not-configured", "No ZIRVO_ENROLL_TOKEN, saved credential or ZIRVO_STATE_FILE is configured, so the SDK is a no-op and sends nothing. If you put the values in a local .env file, load it (for example node --env-file=.env or dotenv); Node does not read .env by itself.");
+          return false;
+        }
+        if (this.credential) await this.heartbeat();
+        if (!this.stopped && !this._timer && (this.credential || this.token)) {
+          this._timer = setInterval(() => { this.heartbeat().catch(() => {}); }, 300000);
+          this._timer.unref && this._timer.unref();
+        }
+        return !!this.credential;
+      } catch { return false; }
+    })();
+    try { return await this._startPromise; }
+    finally { this._startPromise = null; }
+  }
+  async stop() {
+    this.stopped = true;
+    if (this._timer) clearInterval(this._timer);
+    if (this._flushTimer) clearTimeout(this._flushTimer);
+    this._timer = null; this._flushTimer = null;
+    try { await this._flush(true); } catch {}
+  }
 
-  async _request(route, body, auth = true) {
+  async _enroll() {
+    if (this.credential || !this.token || this.stopped) return !!this.credential;
+    const release = await this._acquireStateLock();
+    if (!release) return false;
+    try {
+      this._loadState();
+      if (this.credential) { this.token = null; return true; }
+      const res = await this._request("/agents/enroll", {
+        token: this.token, hostname: this.appName.slice(0, 128), agent_version: SDK_VERSION,
+        os: `node ${process.version}`, arch: this.framework.slice(0, 32), mode: "sdk_node",
+      }, false);
+      if (res && res.credential) {
+        this.credential = res.credential; this.agentId = res.agent_id || null;
+        this.token = null; // single-use: never retain or reuse it
+        if (res.command_public_key) this.publicKey = res.command_public_key;
+        await this._persistCredentialLocked();
+        return true;
+      }
+      return false;
+    } finally { release(); }
+  }
+
+  async _request(route, body, auth = true, retriedAfter401 = false) {
+    if (!this._endpointAllowed()) return null;
     if (Date.now() < this.circuitOpenUntil) return null;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 2000);
@@ -107,7 +304,24 @@ class Zirvo {
         body: JSON.stringify(body),
       });
       clearTimeout(timer);
-      if (res.status === 401) { this.stopped = true; return null; }
+      if (res.status === 401) {
+        // Another instance may have rotated the credential into the
+        // state file since this process loaded it. Adopt that newer
+        // credential and retry once; only stop when the credential
+        // we already hold is the one being rejected.
+        if (auth && !retriedAfter401) {
+          const state = this._readState();
+          if (state && state.credential !== this.credential) {
+            this.credential = state.credential;
+            if (state.agentId) this.agentId = state.agentId;
+            this._pendingPersist = false;
+            this._pendingBaseCredential = null;
+            return this._request(route, body, auth, true);
+          }
+        }
+        this.stopped = true;
+        return null;
+      }
       if (!res.ok) throw new Error("http " + res.status);
       this.failures = 0; this.backoffMs = 1000;
       return await res.json().catch(() => ({}));
@@ -156,8 +370,41 @@ class Zirvo {
   }
 
   async heartbeat() {
+    if (this._heartbeatPromise) return this._heartbeatPromise;
+    this._heartbeatPromise = this._heartbeatOnce();
+    try { return await this._heartbeatPromise; }
+    finally { this._heartbeatPromise = null; }
+  }
+  async _retryPendingPersist() {
+    const previousTimeout = this._lockTimeoutMs;
+    this._lockTimeoutMs = Math.min(previousTimeout, 1000);
+    let release = null;
+    try { release = await this._acquireStateLock(); }
+    finally { this._lockTimeoutMs = previousTimeout; }
+    if (!release) return; // still contended; try again next heartbeat
+    try {
+      const state = this._readState();
+      if (state && state.credential !== this.credential &&
+          state.credential !== this._pendingBaseCredential &&
+          (!state.agentId || !this.agentId || state.agentId === this.agentId)) {
+        // Another instance persisted a newer rotation meanwhile
+        // (a state credential equal to the base is just the old one).
+        this.credential = state.credential;
+        if (!this.agentId) this.agentId = state.agentId;
+      } else {
+        await this._persistCredentialLocked();
+      }
+      this._pendingPersist = false;
+      this._pendingBaseCredential = null;
+    } finally { release(); }
+  }
+  async _heartbeatOnce() {
+    if (!this.stopped && this._pendingPersist && this.credential) {
+      await this._retryPendingPersist().catch(() => {});
+    }
     // Enroll is retried on the heartbeat timer: a transient backend
     // outage at boot must not leave the app unconnected forever.
+    if (!this.stopped && !this.credential) this._loadState();
     if (!this.stopped && !this.credential && this.token) await this._enroll().catch(() => {});
     if (this.stopped || !this.credential) return null;
     const res = await this._request("/agents/sdk/heartbeat", {
@@ -166,16 +413,39 @@ class Zirvo {
       app: { name: this.appName, language: "javascript", framework: this.framework, runtime: `node ${process.version}`, environment: this.environment, version: this.appVersion },
       dependencies: this.dependencies(), posture: this.posture(),
     });
-    if (res) this._applyServerState(res);
+    if (res) await this._applyServerState(res);
     await this._flush();
     return res;
   }
 
-  _applyServerState(res) {
+  async _applyServerState(res) {
     try {
       if (res.credential && res.credential !== this.credential) {
-        this.credential = res.credential;
-        if (this.onCredential) { try { this.onCredential(res.credential, this.agentId); } catch {} }
+        const previous = this.credential;
+        const release = await this._acquireStateLock();
+        if (release) {
+          try {
+            const state = this._readState();
+            if (state && state.credential !== previous && state.credential !== res.credential &&
+                (!state.agentId || !this.agentId || state.agentId === this.agentId)) {
+              // Another instance already persisted a newer rotation.
+              this.credential = state.credential;
+              if (!this.agentId) this.agentId = state.agentId;
+            } else {
+              this.credential = res.credential;
+              await this._persistCredentialLocked();
+            }
+          } finally { release(); }
+        } else {
+          // No lock, no persistence: writing the state file or the
+          // secret manager now could overwrite a newer credential
+          // another instance is persisting. Keep the rotated
+          // credential in memory and retry on the next heartbeat.
+          this.credential = res.credential;
+          this._pendingPersist = true;
+          this._pendingBaseCredential = previous;
+          this._warn("rotation-persist-deferred", "Credential rotated but the state lock was unavailable, so it was not persisted yet; it is held in memory and persistence will be retried on the next heartbeat.");
+        }
       }
       if (res.command_public_key) this.publicKey = res.command_public_key;
       if (res.policy) this.policy = res.policy;
@@ -194,11 +464,11 @@ class Zirvo {
       }
     } catch {}
   }
-  async _flush() {
-    if (!this.credential || !this.queue.length || this.stopped) return;
+  async _flush(force = false) {
+    if (!this.credential || !this.queue.length || (this.stopped && !force)) return;
     const batch = this.queue.splice(0, 100);
     const res = await this._request("/agents/sdk/events", { events: batch });
-    if (res) { this._applyServerState(res); if (this.queue.length) await this._flush(); }
+    if (res) { await this._applyServerState(res); if (this.queue.length) await this._flush(force); }
     else {
       this.queue = batch.concat(this.queue).slice(-500);
       const wait = Math.min(this.backoffMs, 300000) + Math.random() * 1000;

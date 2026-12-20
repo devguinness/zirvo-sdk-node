@@ -1,16 +1,21 @@
+// The constructor never throws into your app: options with the wrong
+// type are ignored and fall back to environment variables or safe
+// defaults. Without a token, saved credential or state file the SDK
+// is a no-op and logs a warning saying so.
 export interface ZirvoOptions {
   endpoint?: string; token?: string; credential?: string; agentId?: string;
-  commandPublicKey?: string; appName?: string; framework?: string;
+  commandPublicKey?: string; stateFile?: string;
+  appName?: string; framework?: string;
   environment?: string; appVersion?: string; secret?: string;
   corsWildcard?: boolean; securityHeaders?: string[];
   allowlistIps?: string[]; ownerUserIds?: Array<string | number>;
   onRevokeSessions?: (userId: string) => Promise<void> | void;
   onKillSwitch?: (feature: string, enabled: boolean) => Promise<void> | void;
-  onCredential?: (credential: string, agentId: string | null) => void;
+  onCredential?: (credential: string, agentId: string | null) => Promise<void> | void;
 }
 export declare class Zirvo {
   constructor(options?: ZirvoOptions);
-  start(): Promise<boolean>; stop(): void; heartbeat(): Promise<unknown>;
+  start(): Promise<boolean>; stop(): Promise<void>; heartbeat(): Promise<unknown>;
   loginFailed(input?: { username?: string; ip?: string }): void;
   loginSucceeded(input?: { username?: string; ip?: string; isAdmin?: boolean }): void;
   adminAction(input?: { username?: string; action?: string }): void;
