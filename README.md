@@ -98,6 +98,17 @@ Next.js route handlers can use `export const GET = zirvo.wrap(handler)`.
 Report authentication events from your login code, for example
 `zirvo.loginFailed({ username, ip: req.ip })`.
 
+Application errors are captured automatically once `start()` runs with
+a token or credential: uncaught exceptions, unhandled rejections and
+5xx responses passing through `middleware()` or `wrap()`. Only the
+redacted error type/message, a stack hash and — for 5xx — the status
+code are sent; never the URL, headers or body. Your process behavior
+does not change: with no crash handler of your own the process still
+prints the error and exits 1, and your own handlers keep full control.
+Bursts are bounded so an error loop cannot flood. To opt out, pass
+`autoCaptureErrors: false` or set `ZIRVO_DISABLE_ERROR_CAPTURE=1`;
+manual `zirvo.captureError(error)` keeps working either way.
+
 Without a token, a saved credential, or a state file, the SDK is a complete
 no-op: your app runs normally, nothing is sent, and it logs a warning
 saying so. To check the first signal, open **Agents** in the dashboard
@@ -111,8 +122,9 @@ names are set, never print the values). Docs: https://docs.zirvo.app
 - Dependency inventory (name + version only), matched by Zirvo against
   OSV advisories for this ecosystem.
 - Authentication events (failed/successful login, admin actions) and
-  application errors with secret redaction; stack traces never leave
-  the app, only a hash for grouping.
+  application errors (automatic uncaught/rejection/5xx capture plus
+  manual `captureError`) with secret redaction; stack traces never
+  leave the app, only a hash for grouping.
 - Configuration posture: debug on, weak/missing secret (boolean only,
   the value never leaves the app), wildcard CORS, missing security
   headers.

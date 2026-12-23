@@ -9,6 +9,13 @@ export interface ZirvoOptions {
   environment?: string; appVersion?: string; secret?: string;
   corsWildcard?: boolean; securityHeaders?: string[];
   allowlistIps?: string[]; ownerUserIds?: Array<string | number>;
+  // Automatic capture of uncaught exceptions, unhandled rejections
+  // and 5xx responses (middleware/wrap). On by default once start()
+  // runs with a token or credential; set false (or
+  // ZIRVO_DISABLE_ERROR_CAPTURE=1) to opt out. Manual captureError
+  // always works. Crash behavior is preserved: with no handler of
+  // your own the process still exits 1; your handlers keep control.
+  autoCaptureErrors?: boolean;
   onRevokeSessions?: (userId: string) => Promise<void> | void;
   onKillSwitch?: (feature: string, enabled: boolean) => Promise<void> | void;
   onCredential?: (credential: string, agentId: string | null) => Promise<void> | void;

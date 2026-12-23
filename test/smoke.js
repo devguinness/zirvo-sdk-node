@@ -1,6 +1,8 @@
 // Smoke and persistence tests: local HTTP only, no real token.
 "use strict";
 const assert = require("node:assert");
+const { spawn } = require("node:child_process");
+const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -19,7 +21,7 @@ function json(res, body) {
 }
 
 (async () => {
-  assert.strictEqual(SDK_VERSION, "1.0.2");
+  assert.strictEqual(SDK_VERSION, "1.0.3");
   delete process.env.ZIRVO_ENROLL_TOKEN;
   delete process.env.ZIRVO_CREDENTIAL;
   delete process.env.ZIRVO_AGENT_ID;
@@ -270,6 +272,166 @@ function json(res, body) {
     assert.deepStrictEqual(seenAuth, ["Bearer credential-old"], "no retry with the same credential");
     await dead.stop();
   });
+
+  // 5. Automatic error capture (1.0.3): uncaught/rejection/5xx.
+  let checks = 0;
+  const check = (cond, msg) => { assert.ok(cond, msg); checks += 1; };
+  const listenerCounts = () => [
+    process.listenerCount("uncaughtException"),
+    process.listenerCount("unhandledRejection"),
+  ];
+
+  // No token/credential: no handlers installed, complete no-op.
+  const beforeNoToken = listenerCounts();
+  const unconfigured = new Zirvo({ appName: "smoke" });
+  assert.strictEqual(await unconfigured.start(), false);
+  check(JSON.stringify(listenerCounts()) === JSON.stringify(beforeNoToken),
+    "no token installs no process handlers");
+  const unconfiguredMw = unconfigured.middleware();
+  const resNoToken = new EventEmitter(); resNoToken.statusCode = 503; resNoToken.end = () => {};
+  unconfiguredMw({ headers: {}, socket: {} }, resNoToken, () => {});
+  resNoToken.emit("finish");
+  check(unconfigured.queue.length === 0, "no token: 5xx captures nothing");
+  await unconfigured.stop();
+
+  // Opt-out by option and by env: no handlers; manual capture works.
+  const beforeOptOut = listenerCounts();
+  const optedOut = new Zirvo({
+    credential: "fake-credential", endpoint: "http://127.0.0.1:9", autoCaptureErrors: false,
+  });
+  assert.strictEqual(await optedOut.start(), true);
+  check(JSON.stringify(listenerCounts()) === JSON.stringify(beforeOptOut),
+    "autoCaptureErrors:false installs no process handlers");
+  optedOut.captureError(new Error("manual still works"));
+  check(optedOut.queue.some((e) => e.type === "app_error"), "manual captureError works when opted out");
+  await optedOut.stop();
+  process.env.ZIRVO_DISABLE_ERROR_CAPTURE = "1";
+  try {
+    check(new Zirvo({ credential: "x" }).autoCaptureErrors === false, "env opt-out honored");
+  } finally { delete process.env.ZIRVO_DISABLE_ERROR_CAPTURE; }
+
+  // Middleware: 5xx captured (status only), 4xx/2xx not, no payload.
+  const mwSdk = new Zirvo({ credential: "fake-credential", endpoint: "http://127.0.0.1:9" });
+  const mwCapture = mwSdk.middleware();
+  const runMw = (status) => {
+    const res = new EventEmitter(); res.statusCode = status; res.end = () => {};
+    mwCapture({
+      headers: { authorization: "Bearer mwsecret" }, socket: {},
+      url: "/checkout?token=mwsecret", body: { password: "mwsecret" },
+    }, res, () => {});
+    res.emit("finish");
+    res.emit("finish"); // duplicate finish must not double-capture
+  };
+  runMw(503); runMw(500); runMw(404); runMw(200);
+  const mwErrors = mwSdk.queue.filter((e) => e.type === "app_error");
+  check(mwErrors.length === 2, "middleware captures 5xx only, once per response");
+  check(mwErrors.every((e) => e.data.error_type === "HttpServerError"), "5xx error_type");
+  check(mwErrors.some((e) => e.data.message === "HTTP 503 response"), "5xx message is status only");
+  check(!JSON.stringify(mwSdk.queue).includes("mwsecret"), "5xx event carries no header/body/url secret");
+  await mwSdk.stop();
+
+  // wrap(): 5xx result captured, 2xx not, throw captured and rethrown.
+  const wrapSdk = new Zirvo({ credential: "fake-credential", endpoint: "http://127.0.0.1:9" });
+  const okHandler = wrapSdk.wrap(async () => new Response("ok", { status: 200 }));
+  const badHandler = wrapSdk.wrap(async () => new Response("bad", { status: 502 }));
+  await okHandler({ headers: new Headers() });
+  await badHandler({ headers: new Headers() });
+  const throwHandler = wrapSdk.wrap(async () => { throw new Error("wrap boom"); });
+  await assert.rejects(() => throwHandler({ headers: new Headers() }), /wrap boom/);
+  checks += 1;
+  check(wrapSdk.queue.filter((e) => e.type === "app_error").length === 2,
+    "wrap captures 5xx result and thrown error, not 2xx");
+  await wrapSdk.stop();
+
+  // Masking: secrets in the message never reach the queue.
+  const maskSdk = new Zirvo({ credential: "fake-credential", endpoint: "http://127.0.0.1:9" });
+  maskSdk.captureError(new Error(
+    "fail password=hunter2 Bearer abc.def.ghi token: xyzsecret "
+    + "https://user:urlsecret@db.internal/x mail a@b.com "
+    + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart",
+  ));
+  const masked = JSON.stringify(maskSdk.queue);
+  for (const secret of ["hunter2", "abc.def.ghi", "xyzsecret", "urlsecret", "a@b.com", "eyJhbGciOiJIUzI1NiJ9"]) {
+    check(!masked.includes(secret), `message masks ${secret}`);
+  }
+  check(maskSdk.queue[0].data.message.length <= 256, "message capped at 256 chars");
+  check(!("stack" in maskSdk.queue[0].data), "stack never sent, only its hash");
+  await maskSdk.stop();
+
+  // Burst bounds: identical errors and total errors are capped.
+  const burstSdk = new Zirvo({ credential: "fake-credential", endpoint: "http://127.0.0.1:9" });
+  for (let i = 0; i < 100; i += 1) burstSdk.captureError(new Error("same loop error"));
+  check(burstSdk.queue.filter((e) => e.type === "app_error").length === 5,
+    "identical error burst capped at 5/minute");
+  await burstSdk.stop();
+  const floodSdk = new Zirvo({ credential: "fake-credential", endpoint: "http://127.0.0.1:9" });
+  for (let i = 0; i < 100; i += 1) {
+    const err = new Error(`distinct ${i}`); err.stack = `stack-${i}`;
+    floodSdk.captureError(err);
+  }
+  check(floodSdk.queue.filter((e) => e.type === "app_error").length === 30,
+    "total error burst capped at 30/minute");
+  await floodSdk.stop();
+
+  // Child processes: crash behavior preserved, event delivered.
+  const received = [];
+  await withServer((req, response) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      if (req.url === "/agents/sdk/events") {
+        for (const event of JSON.parse(body).events) received.push(event);
+      }
+      json(response, {});
+    });
+  }, async (endpoint) => {
+    const childScript = path.join(dir, "child.js");
+    fs.writeFileSync(childScript, `
+      const { Zirvo } = require(${JSON.stringify(path.join(__dirname, "..", "src", "index.js"))});
+      const zirvo = new Zirvo({ endpoint: process.argv[2] });
+      const mode = process.argv[3];
+      zirvo.start().then(() => {
+        if (mode === "uncaught") {
+          setTimeout(() => { throw new Error("child uncaught token=childsecret"); }, 10);
+        } else if (mode === "rejection") {
+          Promise.reject(new Error("child rejection password=childsecret"));
+        } else if (mode === "client-handler") {
+          process.on("uncaughtException", () => {
+            console.log("client handler ran");
+            setTimeout(() => process.exit(42), 1300);
+          });
+          setTimeout(() => { throw new Error("child handled token=childsecret"); }, 10);
+        }
+      });
+    `);
+    const runChild = (mode) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [childScript, endpoint, mode], {
+        env: { ...process.env, ZIRVO_CREDENTIAL: "fake-credential" },
+      });
+      let stdout = ""; let stderr = "";
+      child.stdout.on("data", (d) => { stdout += d; });
+      child.stderr.on("data", (d) => { stderr += d; });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+    });
+
+    let result = await runChild("uncaught");
+    check(result.code === 1, "uncaught: process still exits 1");
+    check(result.stderr.includes("child uncaught"), "uncaught: stack still printed");
+    result = await runChild("rejection");
+    check(result.code === 1, "unhandled rejection: process still exits 1");
+    check(result.stderr.includes("child rejection"), "rejection: error still printed");
+    result = await runChild("client-handler");
+    check(result.code === 42, "client handler keeps control of exit");
+    check(result.stdout.includes("client handler ran"), "client handler still runs");
+
+    const childErrors = received.filter((e) => e.type === "app_error");
+    check(childErrors.length === 3, "all three child errors delivered as app_error");
+    check(!JSON.stringify(received).includes("childsecret"), "child error secrets masked");
+    check(childErrors.every((e) => e.data.stack_hash && e.data.stack_hash.length === 64),
+      "child errors carry stack hash only");
+  });
+  console.log(`auto-capture checks: ${checks}`);
 
   fs.rmSync(dir, { recursive: true, force: true });
   console.log("node smoke ok");

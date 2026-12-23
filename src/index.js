@@ -6,7 +6,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const SDK_VERSION = "1.0.2";
+const SDK_VERSION = "1.0.3";
 // Production backend origin, the same one the host agent enrolls
 // against. Override with ZIRVO_ENDPOINT.
 const DEFAULT_ENDPOINT = "https://zirvobackend.squareweb.app";
@@ -15,8 +15,11 @@ const WEAK_SECRETS = new Set(["secret","password","changeme","dev","test","12345
 function redact(text) {
   if (typeof text !== "string") return "";
   return text
-    .replace(/(authorization|cookie|password|passwd|token|secret|api[_-]?key)\s*[:=]\s*\S+/gi, "$1=[redacted]")
+    .replace(/(authorization|cookie|password|passwd|token|secret|api[_-]?key)["']?\s*[:=]\s*["']?[^\s"',}]+/gi, "$1=[redacted]")
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, "Bearer [redacted]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/gi, "$1[redacted]@")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[jwt]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[aws-key]")
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[email]")
     .slice(0, 256);
 }
@@ -36,6 +39,18 @@ function secretPosture(value) {
   const v = String(value);
   return { missing: false, weak: v.length < 16 || WEAK_SECRETS.has(v.toLowerCase()) };
 }
+
+// Burst bounds for app_error: an error loop must not flood the
+// queue or the backend. Per instance, per rolling minute.
+const ERROR_WINDOW_MS = 60000;
+const ERROR_MAX_PER_WINDOW = 30;
+const ERROR_MAX_SAME_PER_WINDOW = 5;
+
+// One pair of process handlers per process, however many Zirvo
+// instances exist; events go to the first active instance.
+const autoCaptureOwners = new Set();
+let autoCaptureHandlers = null;
+const observedResponses = new WeakSet();
 
 class Zirvo {
   constructor(options = {}) {
@@ -87,6 +102,12 @@ class Zirvo {
     this._pendingPersist = false; // rotated credential held in memory only, lock was unavailable
     this._pendingBaseCredential = null; // credential the state file held when rotation was deferred
     this._lockTimeoutMs = 10000;
+    this.autoCaptureErrors = options.autoCaptureErrors !== false
+      && process.env.ZIRVO_DISABLE_ERROR_CAPTURE !== "1";
+    this._handlersInstalled = false;
+    this._errorWindowStart = 0;
+    this._errorWindowCount = 0;
+    this._errorSeen = new Map(); // stack_hash -> count in window
   }
 
   // ---- lifecycle -------------------------------------------------
@@ -236,6 +257,50 @@ class Zirvo {
     }
     return persisted;
   }
+  _configured() { return !!(this.credential || this.token || this.stateFile); }
+  _installErrorHandlers() {
+    if (!this.autoCaptureErrors || this._handlersInstalled) return;
+    this._handlersInstalled = true;
+    autoCaptureOwners.add(this);
+    if (autoCaptureHandlers) return;
+    const owner = () => {
+      for (const instance of autoCaptureOwners) {
+        if (instance.autoCaptureErrors && !instance.stopped) return instance;
+      }
+      return null;
+    };
+    const fatal = (kind, error, handler) => {
+      const instance = owner();
+      if (instance) instance.captureError(error);
+      // The app's own handlers own the outcome: never exit for them.
+      if (process.listeners(kind).some((listener) => listener !== handler)) return;
+      // Sole handler: Node would have crashed here, so preserve the
+      // crash (stack printed, exit 1) after a capped best-effort flush.
+      try { console.error(error); } catch {}
+      const exit = () => process.exit(1);
+      if (instance) {
+        Promise.race([
+          instance._flush(true).catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 500)),
+        ]).then(exit, exit);
+      } else exit();
+    };
+    const onUncaught = (error) => fatal("uncaughtException", error, onUncaught);
+    const onRejection = (error) => fatal("unhandledRejection", error, onRejection);
+    autoCaptureHandlers = { onUncaught, onRejection };
+    process.on("uncaughtException", onUncaught);
+    process.on("unhandledRejection", onRejection);
+  }
+  _removeErrorHandlers() {
+    if (!this._handlersInstalled) return;
+    this._handlersInstalled = false;
+    autoCaptureOwners.delete(this);
+    if (autoCaptureOwners.size === 0 && autoCaptureHandlers) {
+      process.removeListener("uncaughtException", autoCaptureHandlers.onUncaught);
+      process.removeListener("unhandledRejection", autoCaptureHandlers.onRejection);
+      autoCaptureHandlers = null;
+    }
+  }
   async start() {
     if (this._startPromise) return this._startPromise;
     this._startPromise = (async () => {
@@ -245,9 +310,11 @@ class Zirvo {
           this._warn("endpoint", "Refusing to send Zirvo credentials to a non-HTTPS endpoint (except localhost).");
           return false;
         }
+        if (this._configured()) this._installErrorHandlers();
         this._loadState();
         if (!this.credential && this.token) await this._enroll();
         if (!this.credential && !this.token) {
+          this._removeErrorHandlers();
           this._warn("not-configured", "No ZIRVO_ENROLL_TOKEN, saved credential or ZIRVO_STATE_FILE is configured, so the SDK is a no-op and sends nothing. If you put the values in a local .env file, load it (for example node --env-file=.env or dotenv); Node does not read .env by itself.");
           return false;
         }
@@ -264,6 +331,7 @@ class Zirvo {
   }
   async stop() {
     this.stopped = true;
+    this._removeErrorHandlers();
     if (this._timer) clearInterval(this._timer);
     if (this._flushTimer) clearTimeout(this._flushTimer);
     this._timer = null; this._flushTimer = null;
@@ -494,11 +562,44 @@ class Zirvo {
   }
   loginSucceeded({ username, ip, isAdmin } = {}) { this._enqueue("login_succeeded", { username: username ? String(username).slice(0, 128) : null, ip: ip || null, is_admin: !!isAdmin }); }
   adminAction({ username, action } = {}) { this._enqueue("admin_action", { username: username ? String(username).slice(0, 128) : null, action: String(action || "").slice(0, 128) }); }
+  _enqueueError(errorType, message, stackSource) {
+    const stackHash = crypto.createHash("sha256").update(String(stackSource)).digest("hex");
+    const now = Date.now();
+    if (now - this._errorWindowStart >= ERROR_WINDOW_MS) {
+      this._errorWindowStart = now;
+      this._errorWindowCount = 0;
+      this._errorSeen.clear();
+    }
+    const same = this._errorSeen.get(stackHash) || 0;
+    if (this._errorWindowCount >= ERROR_MAX_PER_WINDOW || same >= ERROR_MAX_SAME_PER_WINDOW) return;
+    this._errorWindowCount += 1;
+    this._errorSeen.set(stackHash, same + 1);
+    this._enqueue("app_error", {
+      error_type: redact(String(errorType || "Error")).slice(0, 64) || "Error",
+      message: redact(String(message || "")), stack_hash: stackHash,
+    });
+  }
   captureError(error) {
     try {
-      const message = redact(error && error.message ? error.message : String(error));
-      const stackHash = crypto.createHash("sha256").update(String(error && error.stack || message)).digest("hex");
-      this._enqueue("app_error", { error_type: (error && error.name) || "Error", message, stack_hash: stackHash });
+      let raw;
+      if (error && typeof error.message === "string" && error.message) raw = error.message;
+      else if (typeof error === "string") raw = error;
+      else {
+        try { raw = JSON.stringify(error) || String(error); }
+        catch { raw = String(error); }
+      }
+      const message = redact(String(raw).slice(0, 1024));
+      this._enqueueError((error && error.name) || "Error", message,
+        String((error && error.stack) || message));
+    } catch {}
+  }
+  // Status code only: no URL, headers or body ever leave the app.
+  _captureHttpError(status) {
+    try {
+      if (!this.autoCaptureErrors || !this._configured()) return;
+      const code = Number(status);
+      if (!Number.isInteger(code) || code < 500 || code > 599) return;
+      this._enqueueError("HttpServerError", `HTTP ${code} response`, `http:${code}`);
     } catch {}
   }
 
@@ -518,6 +619,13 @@ class Zirvo {
   middleware() {
     return (req, res, next) => {
       try {
+        if (this.autoCaptureErrors && res && typeof res.once === "function"
+            && !observedResponses.has(res)) {
+          observedResponses.add(res);
+          res.once("finish", () => this._captureHttpError(res.statusCode));
+        }
+      } catch {}
+      try {
         const ip = (req.headers && (req.headers["x-forwarded-for"] || "").split(",")[0].trim()) || (req.socket && req.socket.remoteAddress) || null;
         const userId = req.user && (req.user.id !== undefined ? req.user.id : req.user.userId);
         if (this.isBlocked({ ip, userId })) { res.statusCode = 403; res.end("Forbidden"); return; }
@@ -532,8 +640,14 @@ class Zirvo {
         const ip = req.headers && typeof req.headers.get === "function" ? (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() : null;
         if (this.isBlocked({ ip })) return new Response("Forbidden", { status: 403 });
       } catch {}
-      try { return await handler(req, ...rest); }
-      catch (error) { this.captureError(error); throw error; }
+      try {
+        const result = await handler(req, ...rest);
+        if (result && typeof result.status === "number") this._captureHttpError(result.status);
+        return result;
+      } catch (error) {
+        if (this.autoCaptureErrors) this.captureError(error);
+        throw error;
+      }
     };
   }
 
