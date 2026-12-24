@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.1.0 — 2026-12-23
+
+Four metadata-only lifecycle notices over the existing
+`POST /agents/sdk/events` rail, each with a closed schema, local
+masking/caps, a per-type burst cap (60/minute), its own opt-out
+option and `ZIRVO_DISABLE_*` environment variable, and total no-op
+behavior without a token or credential:
+
+- `errorGroup(error, { routeTemplate, status, release })` —
+  occurrences aggregate locally over a 60-second window with a count;
+  only a fingerprint hash, capped error type, route template (ids and
+  query stripped), status class and release are sent. Message and
+  stack never leave the app. `flush()`/`stop()` drain the window.
+- `changeMarker({ kind, version, commit, environment })` (alias
+  `markChange`) — deploy/config/dependency/feature-flag markers;
+  commit is a short hex hash, no actor or email.
+- `jobPing(...)` and `wrapJob(name, fn, { expectedIntervalS })`
+  (alias `jobRun`) — started/succeeded/failed with capped duration
+  and expected cadence; the function always runs, concurrent runs
+  never block each other, and the original result/exception passes
+  through untouched.
+- `saleEvent({ stage, method, errorCode, orderRef })` — checkout and
+  payment lifecycle stages for pix/card/boleto/other; no amounts, no
+  card data, no payload, order reference hashed locally.
+
+TypeScript types for all inputs are exported. Zero new dependencies.
+
 ## 1.0.3 — 2026-12-23
 
 Automatic error capture reusing the existing `app_error` event:

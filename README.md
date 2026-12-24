@@ -116,6 +116,54 @@ after deploying — the app should appear within 5 minutes. If it does not,
 first verify the environment names actually reached the process (check the
 names are set, never print the values). Docs: https://docs.zirvo.app
 
+## Lifecycle notices (error groups, changes, jobs, sales)
+
+Four metadata-only notices feed Zirvo's protections. They reuse the same
+queue as every other event, are burst-capped per type, and are a total
+no-op without a token or credential. Raw messages, stacks, payloads,
+amounts and secrets never leave your app: references are hashed locally
+and every field is allowlisted and capped before sending. Each capability
+can be opted out individually (`errorGroups`, `changeMarkers`, `jobRuns`,
+`saleEvents` options, or the matching `ZIRVO_DISABLE_*` environment
+variable set to `1`).
+
+```js
+// Error groups: aggregated locally over a 60-second window with a
+// count. Only a fingerprint hash, the capped error type, the route
+// template (concrete ids and query strings are stripped), the status
+// class and your release label are sent — never the message or stack.
+try {
+  await chargeCustomer(order);
+} catch (error) {
+  zirvo.errorGroup(error, { routeTemplate: "/checkout/:id", status: 503 });
+  throw error;
+}
+
+// Change markers: call once at boot after a deploy, or when a config
+// or feature flag flips. Commit is a short hash; no actor is sent.
+zirvo.changeMarker({ kind: "deploy", version: "2.3.4", commit: "abcdef123456" });
+
+// Jobs: wrapJob emits started, then succeeded/failed with duration.
+// Your function always runs exactly as given, concurrent runs of the
+// same job never block each other, and the original result or
+// exception passes through untouched. expectedIntervalS declares the
+// cadence so a job that stops running is noticed.
+await zirvo.wrapJob("nightly-report", () => buildNightlyReport(), {
+  expectedIntervalS: 86400,
+});
+// Or ping phases yourself: zirvo.jobPing({ jobName: "nightly-report",
+//   phase: "started", expectedIntervalS: 86400 });
+
+// Sale lifecycle: stage and method only. No amounts, no card data, no
+// payload; the order reference is hashed before sending.
+zirvo.saleEvent({ stage: "checkout_started", method: "pix", orderRef: order.id });
+zirvo.saleEvent({ stage: "payment_failed", method: "card", errorCode: "card_declined" });
+```
+
+Call `await zirvo.flush()` from your graceful-shutdown handler (or rely on
+`stop()`) to send aggregated error groups immediately instead of waiting
+for the window.
+
 ## What it does
 
 - Presence/heartbeat with app identity (language, framework, runtime).
@@ -125,6 +173,10 @@ names are set, never print the values). Docs: https://docs.zirvo.app
   application errors (automatic uncaught/rejection/5xx capture plus
   manual `captureError`) with secret redaction; stack traces never
   leave the app, only a hash for grouping.
+- Lifecycle notices with closed, metadata-only schemas: aggregated
+  error groups (`errorGroup`), change markers (`changeMarker`), job
+  runs (`jobPing`/`wrapJob`) and sale lifecycle events (`saleEvent`),
+  each with its own opt-out.
 - Configuration posture: debug on, weak/missing secret (boolean only,
   the value never leaves the app), wildcard CORS, missing security
   headers.

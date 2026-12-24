@@ -6,7 +6,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const SDK_VERSION = "1.0.3";
+const SDK_VERSION = "1.1.0";
 // Production backend origin, the same one the host agent enrolls
 // against. Override with ZIRVO_ENDPOINT.
 const DEFAULT_ENDPOINT = "https://zirvobackend.squareweb.app";
@@ -38,6 +38,81 @@ function secretPosture(value) {
   if (value === undefined || value === null || value === "") return { missing: true, weak: false };
   const v = String(value);
   return { missing: false, weak: v.length < 16 || WEAK_SECRETS.has(v.toLowerCase()) };
+}
+
+// ---- closed notice schemas (Onda 4) -----------------------------
+// Every field below is allowlisted, capped and masked locally:
+// raw messages, stacks, payloads, amounts and secrets never leave
+// the client. Unknown input fields are ignored, never forwarded.
+const CHANGE_KINDS = new Set(["deploy", "config", "dependency", "feature_flag"]);
+const JOB_PHASES = new Set(["started", "succeeded", "failed"]);
+const SALE_STAGES = new Set([
+  "checkout_started", "checkout_completed", "checkout_failed",
+  "payment_succeeded", "payment_failed", "webhook_received", "webhook_failed",
+]);
+const SALE_METHODS = new Set(["pix", "card", "boleto", "other"]);
+const NOTICE_MAX_PER_MINUTE = 60; // per notice type, per instance
+const ERROR_GROUP_WINDOW_MS = 60000;
+const ERROR_GROUP_MAX_DISTINCT = 100;
+const ERROR_GROUP_MAX_COUNT = 10000;
+
+function hash32(value) {
+  return crypto.createHash("sha256").update(String(value)).digest("hex").slice(0, 32);
+}
+// Short identifier-shaped token (error type, version, release,
+// error code, environment). Anything secret-shaped (spaces, "=",
+// "@", URL punctuation, overlong) is rejected, not forwarded.
+function cappedToken(value, max) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const v = String(value).trim();
+  if (!v || v.length > max || !/^[A-Za-z0-9][A-Za-z0-9._+\/-]*$/.test(v)) return null;
+  if (/(token|secret|password|passwd|api[_-]?key|authorization|cookie)/i.test(v)) return null;
+  return v;
+}
+function cappedSlug(value, max) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const v = String(value).toLowerCase().replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "").slice(0, max).replace(/-+$/, "");
+  return v || null;
+}
+// "/users/123/orders/9f2c…?token=x" -> "/users/:id/orders/:id".
+// Query, fragment and concrete ids never survive; only the template.
+function routeTemplate(value) {
+  if (typeof value !== "string" || !value.startsWith("/")) return null;
+  const pathOnly = value.split(/[?#]/)[0];
+  const segments = pathOnly.split("/").slice(0, 16).map((segment) => {
+    if (!segment) return segment;
+    if (segment.startsWith(":")) return cappedSlug(segment.slice(1), 32) ? `:${cappedSlug(segment.slice(1), 32)}` : ":id";
+    if (/^\d+$/.test(segment) || /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(segment)
+        || /^[0-9a-f]{16,}$/i.test(segment) || segment.length > 40
+        || /[@=%]/.test(segment)) return ":id";
+    return /^[A-Za-z0-9._~-]+$/.test(segment) ? segment : ":id";
+  });
+  const out = segments.join("/").slice(0, 128);
+  return out.startsWith("/") ? out : null;
+}
+function statusClass(value, status) {
+  if (typeof value === "string" && /^[1-5]xx$/.test(value)) return value;
+  const code = Number(status);
+  return Number.isInteger(code) && code >= 100 && code <= 599
+    ? `${Math.floor(code / 100)}xx` : null;
+}
+function cappedInt(value, min, max) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(Math.max(Math.round(n), min), max) : null;
+}
+// Fingerprint from error type + route + status class + stack frame
+// function names only: no message, no file paths, no line content.
+function errorFingerprint(errorType, route, klass, error) {
+  let frames = "";
+  try {
+    const stack = error && typeof error.stack === "string" ? error.stack : "";
+    frames = stack.split("\n").slice(1, 6).map((line) => {
+      const match = line.match(/at\s+(?:async\s+)?([A-Za-z0-9_$<>.[\] ]+?)\s*\(/);
+      return match ? match[1].trim().slice(0, 64) : "";
+    }).filter(Boolean).join(">");
+  } catch {}
+  return hash32(`${errorType}|${route || ""}|${klass || ""}|${frames}`);
 }
 
 // Burst bounds for app_error: an error loop must not flood the
@@ -104,6 +179,23 @@ class Zirvo {
     this._lockTimeoutMs = 10000;
     this.autoCaptureErrors = options.autoCaptureErrors !== false
       && process.env.ZIRVO_DISABLE_ERROR_CAPTURE !== "1";
+    // Per-capability opt-out for the Onda 4 notices. Each capability
+    // is on by default once configured; disabling one never affects
+    // the others, and wrapJob still runs the client's function.
+    this.errorGroups = options.errorGroups !== false
+      && process.env.ZIRVO_DISABLE_ERROR_GROUPS !== "1";
+    this.changeMarkers = options.changeMarkers !== false
+      && process.env.ZIRVO_DISABLE_CHANGE_MARKERS !== "1";
+    this.jobRuns = options.jobRuns !== false
+      && process.env.ZIRVO_DISABLE_JOB_RUNS !== "1";
+    this.saleEvents = options.saleEvents !== false
+      && process.env.ZIRVO_DISABLE_SALE_EVENTS !== "1";
+    this.release = cappedToken(options.release, 64)
+      || (this.appVersion !== "0.0.0" ? cappedToken(this.appVersion, 64) : null);
+    this._noticeWindows = new Map(); // type -> {start, count}
+    this._errorGroups = new Map(); // fingerprint -> aggregated notice
+    this._errorGroupTimer = null;
+    this._errorGroupWindowMs = ERROR_GROUP_WINDOW_MS;
     this._handlersInstalled = false;
     this._errorWindowStart = 0;
     this._errorWindowCount = 0;
@@ -330,12 +422,22 @@ class Zirvo {
     finally { this._startPromise = null; }
   }
   async stop() {
+    this._drainErrorGroups();
     this.stopped = true;
     this._removeErrorHandlers();
     if (this._timer) clearInterval(this._timer);
     if (this._flushTimer) clearTimeout(this._flushTimer);
-    this._timer = null; this._flushTimer = null;
+    if (this._errorGroupTimer) clearTimeout(this._errorGroupTimer);
+    this._timer = null; this._flushTimer = null; this._errorGroupTimer = null;
     try { await this._flush(true); } catch {}
+  }
+  // Send queued notices now (including aggregated error groups).
+  // Fire-and-forget safe: resolves even when unconfigured/offline.
+  async flush() {
+    try {
+      this._drainErrorGroups();
+      await this._flush(true);
+    } catch {}
   }
 
   async _enroll() {
@@ -600,6 +702,169 @@ class Zirvo {
       const code = Number(status);
       if (!Number.isInteger(code) || code < 500 || code > 599) return;
       this._enqueueError("HttpServerError", `HTTP ${code} response`, `http:${code}`);
+    } catch {}
+  }
+
+  // ---- Onda 4 notices (closed schemas, metadata only) ------------
+  // All four reuse the existing queue/flush rail to
+  // POST /agents/sdk/events, are burst-capped per type, and are a
+  // total no-op without a token/credential/state file. None throws
+  // into the host app or waits on the network.
+  _noticeAllowed(type, enabled) {
+    try {
+      if (!enabled || this.stopped || !this._configured()) return false;
+      const now = Date.now();
+      const window = this._noticeWindows.get(type);
+      if (!window || now - window.start >= 60000) {
+        this._noticeWindows.set(type, { start: now, count: 1 });
+        return true;
+      }
+      if (window.count >= NOTICE_MAX_PER_MINUTE) return false;
+      window.count += 1;
+      return true;
+    } catch { return false; }
+  }
+  _drainErrorGroups() {
+    try {
+      if (this._errorGroupTimer) {
+        clearTimeout(this._errorGroupTimer);
+        this._errorGroupTimer = null;
+      }
+      for (const notice of this._errorGroups.values()) {
+        this._enqueue("error_group", notice);
+      }
+      this._errorGroups.clear();
+    } catch {}
+  }
+  // Aggregate one occurrence of an error into its group. Only a
+  // local fingerprint, capped error type, route template (no query,
+  // no concrete ids), status class, aggregated count and capped
+  // release are sent — never the message or the stack. Groups are
+  // flushed after a 60s window, on flush() and on stop().
+  errorGroup(error, options = {}) {
+    try {
+      if (!this.errorGroups || this.stopped || !this._configured()) return;
+      if (!options || typeof options !== "object" || Array.isArray(options)) options = {};
+      const errorType = cappedToken(
+        (error && typeof error.name === "string" && error.name)
+          || options.errorType || "Error", 64) || "Error";
+      const route = routeTemplate(options.routeTemplate || options.route);
+      const klass = statusClass(options.statusClass, options.status);
+      const release = cappedToken(options.release, 64) || this.release;
+      const fingerprint = errorFingerprint(errorType, route, klass, error);
+      const existing = this._errorGroups.get(fingerprint);
+      if (existing) {
+        existing.count = Math.min(existing.count + 1, ERROR_GROUP_MAX_COUNT);
+        return;
+      }
+      if (this._errorGroups.size >= ERROR_GROUP_MAX_DISTINCT) return;
+      if (!this._noticeAllowed("error_group", true)) return;
+      const notice = { fingerprint, error_type: errorType, count: 1 };
+      if (route) notice.route_template = route;
+      if (klass) notice.status_class = klass;
+      if (release) notice.release = release;
+      this._errorGroups.set(fingerprint, notice);
+      if (!this._errorGroupTimer) {
+        this._errorGroupTimer = setTimeout(() => {
+          this._errorGroupTimer = null;
+          this._drainErrorGroups();
+        }, this._errorGroupWindowMs);
+        this._errorGroupTimer.unref && this._errorGroupTimer.unref();
+      }
+    } catch {}
+  }
+  // Mark a deploy/config/dependency/feature-flag change. No actor,
+  // no email; commit is a short hex hash only.
+  changeMarker(input = {}) {
+    try {
+      if (!input || typeof input !== "object" || Array.isArray(input)) return;
+      if (!CHANGE_KINDS.has(input.kind)) return;
+      if (!this._noticeAllowed("change_marker", this.changeMarkers)) return;
+      const notice = {
+        kind: input.kind,
+        environment: cappedSlug(input.environment || this.environment, 32) || "production",
+      };
+      const version = cappedToken(input.version, 64);
+      if (version) notice.version = version;
+      if (typeof input.commit === "string" && /^[0-9a-f]{7,40}$/i.test(input.commit.trim())) {
+        notice.commit = input.commit.trim().toLowerCase().slice(0, 12);
+      }
+      this._enqueue("change_marker", notice);
+    } catch {}
+  }
+  markChange(input) { this.changeMarker(input); }
+  // One job lifecycle ping. runId/order references are hashed
+  // locally, so the opaque id sent can never carry client data.
+  jobPing(input, phase, options = {}) {
+    try {
+      let data = {};
+      if (typeof input === "string") data = { ...(options || {}), jobName: input, phase };
+      else if (input && typeof input === "object" && !Array.isArray(input)) data = input;
+      else return;
+      const jobName = cappedSlug(data.jobName || data.job_name || data.name, 64);
+      if (!jobName || !JOB_PHASES.has(data.phase)) return;
+      if (!this._noticeAllowed("job_run", this.jobRuns)) return;
+      const notice = {
+        job_name: jobName,
+        phase: data.phase,
+        run_id: data.runId || data.run_id
+          ? hash32(data.runId || data.run_id)
+          : crypto.randomUUID().replace(/-/g, "").slice(0, 32),
+      };
+      const duration = cappedInt(data.durationMs ?? data.duration_ms, 0, 604800000);
+      if (duration !== null && (data.durationMs !== undefined || data.duration_ms !== undefined)) {
+        notice.duration_ms = duration;
+      }
+      const interval = cappedInt(
+        data.expectedIntervalS ?? data.expected_interval_s, 1, 31622400);
+      if (interval !== null
+          && (data.expectedIntervalS !== undefined || data.expected_interval_s !== undefined)) {
+        notice.expected_interval_s = interval;
+      }
+      this._enqueue("job_run", notice);
+    } catch {}
+  }
+  // Run the client's job function, emitting started then
+  // succeeded/failed. The function always runs exactly as given —
+  // even unconfigured or opted out — concurrent runs of the same
+  // job never block each other, and the original result/exception
+  // is returned/rethrown untouched.
+  async wrapJob(jobName, fn, options = {}) {
+    if (typeof fn !== "function") throw new TypeError("wrapJob requires a function");
+    const opts = options && typeof options === "object" && !Array.isArray(options) ? options : {};
+    const runId = opts.runId || crypto.randomUUID();
+    const startedAt = Date.now();
+    this.jobPing({ jobName, phase: "started", runId,
+      expectedIntervalS: opts.expectedIntervalS });
+    try {
+      const result = await fn();
+      this.jobPing({ jobName, phase: "succeeded", runId,
+        durationMs: Date.now() - startedAt,
+        expectedIntervalS: opts.expectedIntervalS });
+      return result;
+    } catch (error) {
+      this.jobPing({ jobName, phase: "failed", runId,
+        durationMs: Date.now() - startedAt,
+        expectedIntervalS: opts.expectedIntervalS });
+      throw error;
+    }
+  }
+  jobRun(jobName, fn, options) { return this.wrapJob(jobName, fn, options); }
+  // Sale/checkout lifecycle metadata only: no amounts, no card
+  // data, no payload. orderRef is hashed locally before sending.
+  saleEvent(input = {}) {
+    try {
+      if (!input || typeof input !== "object" || Array.isArray(input)) return;
+      if (!SALE_STAGES.has(input.stage) || !SALE_METHODS.has(input.method)) return;
+      if (!this._noticeAllowed("sale_event", this.saleEvents)) return;
+      const notice = { stage: input.stage, method: input.method };
+      const errorCode = cappedToken(input.errorCode || input.error_code, 64);
+      if (errorCode) notice.error_code = errorCode;
+      const orderRef = input.orderRef || input.order_ref;
+      if (orderRef !== undefined && orderRef !== null && String(orderRef)) {
+        notice.order_ref = hash32(orderRef);
+      }
+      this._enqueue("sale_event", notice);
     } catch {}
   }
 

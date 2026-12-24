@@ -1,7 +1,7 @@
 {
   "name": "zirvo-sdk",
-  "version": "1.0.3",
-  "description": "Zirvo security SDK for Node.js and TypeScript: dependency inventory, auth and error events, posture, opt-in protective actions. Zero dependencies, never breaks your app.",
+  "version": "1.1.0",
+  "description": "Zirvo security SDK for Node.js and TypeScript: dependency inventory, auth and error events, error groups, change markers, job and sale lifecycle notices, posture, opt-in protective actions. Zero dependencies, never breaks your app.",
   "license": "SEE LICENSE IN LICENSE",
   "main": "src/index.js",
   "types": "src/index.d.ts",
@@ -38,6 +38,6 @@
     "url": "git+https://github.com/devguinness/zirvo-sdk-node.git"
   },
   "scripts": {
-    "test": "node test/smoke.js"
+    "test": "node test/smoke.js && node test/notices.js"
   }
 }
