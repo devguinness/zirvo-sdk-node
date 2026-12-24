@@ -21,7 +21,7 @@ function json(res, body) {
 }
 
 (async () => {
-  assert.strictEqual(SDK_VERSION, "1.0.3");
+  assert.strictEqual(SDK_VERSION, "1.1.0");
   delete process.env.ZIRVO_ENROLL_TOKEN;
   delete process.env.ZIRVO_CREDENTIAL;
   delete process.env.ZIRVO_AGENT_ID;
